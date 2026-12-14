@@ -2,6 +2,7 @@
 
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QDebug>
 #include <QNetworkDatagram>
 #include <QRegularExpression>
 #include <QUuid>
@@ -98,11 +99,20 @@ bool UdpCommandClient::configure(const QHostAddress &targetIpv4, quint16 targetP
         if (socket_.state() != QAbstractSocket::BoundState
             && !socket_.bind(localBindAddress, localPort)) {
             configurationError_ = QStringLiteral("Unable to bind command socket: %1").arg(socket_.errorString());
+            qWarning().noquote() << QStringLiteral("Camera UDP socket bind failed for destination %1:%2: %3")
+                                        .arg(targetIpv4.toString())
+                                        .arg(targetPort)
+                                        .arg(socket_.errorString());
         } else {
             targetAddress_ = targetIpv4;
             targetPort_ = targetPort;
             acknowledgementTimeoutMs_ = acknowledgementTimeoutMs;
             configured_ = true;
+            qInfo().noquote() << QStringLiteral("Camera UDP socket bound locally to %1:%2; destination %3:%4")
+                                     .arg(socket_.localAddress().toString())
+                                     .arg(socket_.localPort())
+                                     .arg(targetAddress_.toString())
+                                     .arg(targetPort_);
         }
     }
     if (error) *error = configurationError_;
@@ -158,10 +168,23 @@ QString UdpCommandClient::sendCommand(const QString &commandName, const QJsonObj
 
     QString error;
     if (!validParameters(commandName, parameters, &error)) {
+        qWarning().noquote() << QStringLiteral("Camera UDP command=%1 destination=%2:%3 result=not sent reason=%4")
+                                    .arg(commandName,
+                                         configured_ ? targetAddress_.toString()
+                                                     : QString::fromLocal8Bit(qgetenv("CAMERATELEMETRY_COMMAND_TARGET_IPV4")).trimmed(),
+                                         configured_ ? QString::number(targetPort_)
+                                                     : QString::fromLocal8Bit(qgetenv("CAMERATELEMETRY_COMMAND_PORT")).trimmed(),
+                                         error);
         emit commandFinished(commandId, commandName, QStringLiteral("failure"), error, parameters);
         return {};
     }
     if (!configured_ && !configureFromEnvironment(&error)) {
+        const QString destination = QString::fromLocal8Bit(
+            qgetenv("CAMERATELEMETRY_COMMAND_TARGET_IPV4")).trimmed();
+        const QString port = QString::fromLocal8Bit(qgetenv("CAMERATELEMETRY_COMMAND_PORT")).trimmed();
+        qWarning().noquote() << QStringLiteral("Camera UDP command=%1 destination=%2:%3 result=not sent reason=%4")
+                                    .arg(commandName, destination,
+                                         port.isEmpty() ? QStringLiteral("5006") : port, error);
         emit commandFinished(commandId, commandName, QStringLiteral("failure"), error, parameters);
         return {};
     }
@@ -176,12 +199,24 @@ QString UdpCommandClient::sendCommand(const QString &commandName, const QJsonObj
     });
     timeout->start(acknowledgementTimeoutMs_);
 
-    if (socket_.writeDatagram(payload, targetAddress_, targetPort_) != payload.size()) {
+    const qint64 bytesSent = socket_.writeDatagram(payload, targetAddress_, targetPort_);
+    if (bytesSent != payload.size()) {
         const QString socketError = QStringLiteral("Could not send camera command: %1").arg(socket_.errorString());
+        qWarning().noquote() << QStringLiteral("Camera UDP command=%1 destination=%2:%3 result=failed bytes=%4/%5 error=%6")
+                                    .arg(commandName, targetAddress_.toString())
+                                    .arg(targetPort_)
+                                    .arg(bytesSent)
+                                    .arg(payload.size())
+                                    .arg(socket_.errorString());
         emit networkError(socketError);
         finishCommand(commandId, QStringLiteral("failure"), socketError);
         return {};
     }
+    qInfo().noquote() << QStringLiteral("Camera UDP command=%1 destination=%2:%3 result=sent bytes=%4 local_port=%5")
+                             .arg(commandName, targetAddress_.toString())
+                             .arg(targetPort_)
+                             .arg(bytesSent)
+                             .arg(socket_.localPort());
     return commandId;
 }
 
